@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.bak
+*.log
+.env
+.env.*
+config.json
+state/
+.DS_Store
