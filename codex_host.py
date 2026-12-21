@@ -79,24 +79,3 @@ def child(info):
     return bool(info.get("parentThreadId") or info.get("parent_thread_id") or info.get("agentNickname")
                 or info.get("agent_nickname") or (isinstance(source, dict) and "subAgent" in source)
                 or source in ("subAgent", "subagent"))
-
-
-def stop_prompt(event):
-    """仅恢复与 Stop.turn_id 一致的消息，不从文件首部猜测分叉起点。"""
-    path, turn = event.get("transcript_path"), event.get("turn_id")
-    if not path or not turn:
-        return ""
-    active = False
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            if '"event_msg"' not in line:
-                continue
-            item = json.loads(line).get("payload", {})
-            if item.get("type") == "task_started":
-                active = item.get("turn_id") == turn
-            if active and item.get("type") == "user_message":
-                return item.get("message") or ""
-            msg = item.get("item") or {}
-            if msg.get("type") == "UserMessage" and item.get("turn_id") == turn:
-                return "\n".join(p.get("text", "") for p in msg.get("content", []))
-    return ""

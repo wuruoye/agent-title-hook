@@ -37,12 +37,20 @@ def main():
     preview.add_argument("prompt", nargs="?")
     preview.add_argument("--parent")
     preview.add_argument("--reply", default="")
+    propose = sub.add_parser("propose", help="由当前会话提交本轮候选标题")
+    propose.add_argument("host", choices=hook.EVENTS)
+    propose.add_argument("sid")
+    propose.add_argument("key")
+    propose.add_argument("topic")
     runner = sub.add_parser("run")
     runner.add_argument("host", choices=hook.EVENTS)
     runner.add_argument("--agent-title-hook", action="store_true")
     args = parser.parse_args()
     if args.action == "run":
         run(args.host)
+    elif args.action == "propose":
+        accepted = hook.propose(args.host, args.sid, args.key, args.topic)
+        print("已收到候选标题" if accepted else "已跳过，无需重试")
     elif args.action == "preview":
         raw = args.prompt or sys.stdin.buffer.read().decode("utf-8-sig")
         data = context(raw, args.reply, hook.settings().get("relay_dirs"))

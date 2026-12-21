@@ -12,11 +12,12 @@ import sys
 import agy
 import codex_host as codex
 import models
-from titles import WECOM, base_name, context, generic, label, local_topic
+import session_titles
+from titles import ARROW, WECOM, base_name, context, generic, label, local_topic
 
 HOME = Path(os.getenv("AGENT_TITLE_HOME") or Path.home() / ".agent-title-hook")
 ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
-EVENTS = {"agy": ("PreInvocation", "Stop"), "claude": ("SessionStart", "UserPromptSubmit"),
+EVENTS = {"agy": ("PreInvocation", "Stop"), "claude": ("SessionStart", "UserPromptSubmit", "Stop"),
           "codex": ("SessionStart", "UserPromptSubmit", "Stop")}
 
 
@@ -31,7 +32,7 @@ def digest(value):
 
 @contextmanager
 def session(host, sid):
-    # 分会话加锁。原子替换，状态不保存提示、回复、标题原文。
+    # 跨进程按会话串行。只暂存本轮候选标题，不保存请求或回复原文。
     directory = HOME / "state" / host
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = directory / (digest(sid) + ".json")
@@ -48,7 +49,8 @@ def session(host, sid):
         yield state
         if state != before:
             temp = target.with_suffix(".tmp")
-            temp.write_text(json.dumps(state), encoding="utf-8")
+            with os.fdopen(os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w") as f:
+                json.dump(state, f)
             temp.replace(target)
 
 
@@ -58,40 +60,110 @@ def inherited(current, parent):
     return current != base_name(current)
 
 
-def choose(state, current, prompt, reply, fork, parent, config, final=False):
-    """只给有证据的继承标题、占位标题或未命名的企微/分支会话改名。"""
+def propose(host, sid, key, text):
+    if not ID.fullmatch(sid):
+        return False
+    with session(host, sid) as state:
+        return session_titles.submit(state, key, text)
+
+
+def protect(state):
+    state.clear()
+    state["done"] = True
+
+
+def remember(state, title):
+    state.pop("pending", None)
+    state.pop("deferred", None)
+    state["managed"] = digest(title)
+    state["attempts"] = 0
+
+
+def decide(host, sid, event, state, current, prompt, fork, parent, config):
+    """在模型读取请求前决定是否委托。显式指定的其他提供商仍按原方式工作。"""
     if not prompt or prompt.lstrip().startswith(("/fork", "/branch", "/rename", "/clear")):
-        return ""
-    signature = digest(current)
-    if state.get("baseline", signature) != signature and not (fork and inherited(current, parent)):
-        state["done"] = True
-        return ""
+        return {}
+    switch = "managed" in state
+    expected = state.get("managed") or state.get("baseline")
+    if expected and expected != digest(current):
+        protect(state)
+        return {}
+    if switch and fork and not parent:
+        parent = current.partition(ARROW)[2]
+    if fork and not parent and current != base_name(current):
+        parent = base_name(current)
+    inherited_name = fork and inherited(current, parent)
     placeholder = generic(current) or current.startswith(("@[企微·", "<untrusted_wecom_message", "# 企业微信会话上下文"))
-    if not placeholder and not (fork and inherited(current, parent)):
-        state["done"] = True
-        return ""
-    data = context(prompt, reply, config.get("relay_dirs"))
-    if not (fork or current or WECOM.search(prompt) or generic(data["request"])):
-        state["done"] = True
-        return ""
-    state.setdefault("baseline", signature)
-    if not final:
-        state["attempts"] = state.get("attempts", 0) + 1
-    # 过于泛化的第一问，等回复或下一条具体请求，避免把“继续”写进侧栏。
-    if fork and not local_topic({**data, "reply": ""}) and state.get("attempts", 0) < 2:
-        return ""
+    if not switch and not inherited_name and (not placeholder or (host == "claude" and current)):
+        protect(state)
+        return {}
+    data = context(prompt, directories=config.get("relay_dirs"))
+    if switch:
+        if not session_titles.SWITCH.match(data["request"]):
+            return {}
+        data["request"] = session_titles.SWITCH.sub("", data["request"])
+    elif not (fork or current or WECOM.search(prompt) or generic(data["request"])):
+        protect(state)
+        return {}
+    state.setdefault("baseline", digest(current))
+    state["attempts"] = state.get("attempts", 0) + 1
+    if config.get("provider", "session") == "session":
+        return session_titles.begin(host, sid, state, data, fork, parent, digest(current),
+                                    event.get("turn_id"), switch)
     try:
         topic = models.generate(data, config)
     except Exception as error:
         print("[agent-title-hook] model:", type(error).__name__, file=sys.stderr)
         topic = local_topic(data)
-    if not topic:
+    return label(topic, fork, parent) if topic else {}
+
+
+def finalize(state, current, reply):
+    request = state.pop("pending")
+    # 新线程的标题可能在请求开始之后才初始化。只接受可确认的占位名或继承名。
+    initialized = request["before"] == digest("") and (
+        generic(current) or (request["fork"] and request["parent"] and inherited(current, request["parent"]))
+    )
+    if digest(current) != request["before"] and not initialized:
+        protect(state)
         return ""
-    title = label(topic, fork, parent)
-    if title == current:
-        state["done"] = True
-        return ""
-    return title
+    return session_titles.finish(request, reply or "")
+
+
+def claude_output(name, title):
+    return {"hookSpecificOutput": {"hookEventName": name, "sessionTitle": title}}
+
+
+def claude_stop(event, state):
+    """Stop 不接受 sessionTitle。优先由官方 SDK 立即改名，否则留给下一次原生事件。"""
+    request = state.pop("pending")
+    title = session_titles.finish(request, event.get("last_assistant_message") or "")
+    if not title:
+        return {}
+    try:
+        from claude_agent_sdk import get_session_info, rename_session
+        info = get_session_info(event["session_id"])
+        if info is None:
+            raise FileNotFoundError()
+        if digest(info.custom_title or "") != request["before"]:
+            protect(state)
+            return {}
+        rename_session(event["session_id"], title)
+        remember(state, title)
+    except (ImportError, OSError, ValueError, AttributeError):
+        state["deferred"] = {"before": request["before"], "title": title}
+    return {}
+
+
+def deliver_claude(event, state):
+    saved = state["deferred"]
+    if digest(event.get("session_title") or "") != saved["before"]:
+        protect(state)
+        return {}
+    if event.get("hook_event_name") == "SessionStart" and event.get("source") not in ("resume", "startup", "fork"):
+        return {}
+    remember(state, saved["title"])
+    return claude_output(event["hook_event_name"], saved["title"])
 
 
 def claude_parent(event):
@@ -126,84 +198,111 @@ def claude_event(event, state, config):
     current = event.get("session_title") or ""
     fork = state.get("source") == "fork"
     parent = claude_parent(event) if fork else ""
-    if fork and not parent and current != base_name(current):
-        parent = base_name(current)
-    if current and not (fork and inherited(current, parent)):
-        state["done"] = True
-        return {}
-    title = choose(state, current, event.get("prompt"), "", fork, parent, config)
-    if not title:
-        return {}
-    state["done"] = True
-    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "sessionTitle": title}}
+    result = decide("claude", event["session_id"], event, state, current, event.get("prompt"), fork, parent, config)
+    if isinstance(result, dict):
+        return result
+    remember(state, result)
+    return claude_output("UserPromptSubmit", result)
 
 
 def codex_event(event, state, config, meta, final):
     sid = event["session_id"]
-    if final and ("turn" not in state or state["turn"] != event.get("turn_id")):
-        return
-    prompt = codex.stop_prompt(event) if final else event.get("prompt")
-    if not prompt:
-        return
-    if not final:
-        if state.get("turn") == event.get("turn_id") and event.get("turn_id"):
-            return
-        state["turn"] = event.get("turn_id")
-    fork = state.get("source") == "fork" or bool(meta.get("forked_from_id"))
-    if not (fork or final or generic(prompt) or WECOM.search(prompt)):
-        # 普通请求延迟到 Stop，在宿主生成标题后再判断。
-        return
     with codex.server(config) as rpc:
-        info = codex.read(rpc, sid)
+        try:
+            info = codex.read(rpc, sid)
+        except RuntimeError:
+            # 首次提交时线程可能还未持久化。只有 Stop 能最终决定是否写入。
+            if final or state.get("source") not in ("startup", "fork") or config.get("provider", "session") != "session":
+                raise
+            info = {}
         if codex.child(info):
-            return
+            return {}
         current = info.get("name") or ""
         origin = info.get("forkedFromId") or meta.get("forked_from_id")
-        parent = ""
-        if origin and origin != sid:
+        parent = state["pending"]["parent"] if final else ""
+        if not parent and origin and origin != sid:
             with suppress(RuntimeError):
                 parent = codex.read(rpc, origin).get("name") or ""
-        fork = fork or bool(origin)
-        if fork and not parent and current != base_name(current):
-            parent = base_name(current)
-        title = choose(state, current, prompt, event.get("last_assistant_message") or "",
-                       fork, parent, config, final)
-        if not title:
-            return
+        fork = state.get("source") == "fork" or bool(origin)
+        if final:
+            if origin:
+                state["pending"] = {**state["pending"], "fork": True, "parent": parent}
+            result = finalize(state, current, event.get("last_assistant_message"))
+        else:
+            result = decide("codex", sid, event, state, current, event.get("prompt"), fork, parent, config)
+        if not result or isinstance(result, dict):
+            return result or {}
         latest = codex.read(rpc, sid)
-        if (latest.get("name") or "") == current and not codex.child(latest):
-            rpc("thread/name/set", threadId=sid, name=title)
-        state["done"] = True
+        if (latest.get("name") or "") != current or codex.child(latest):
+            protect(state)
+            return {}
+        rpc("thread/name/set", threadId=sid, name=result)
+        remember(state, result)
+        return {}
 
 
 def agy_event(event, state, config, final):
     sid = event["conversationId"]
     child, origin, step = agy.origin(sid)
     if child:
-        state["done"] = True
-        return
-    prompt, reply, count = agy.turn(event, origin, step)
-    if count > (2 if "baseline" in state else 1):
-        state["done"] = True
-        return
+        protect(state)
+        return {}
     current, protected = agy.read(sid)
     if protected:
-        state["done"] = True
+        protect(state)
+        return {}
+    if final:
+        reply = ""
+        if not (state["pending"].get("candidate") or state["pending"]["fallback"]):
+            _, reply, _ = agy.turn(event, origin, step)
+        result = finalize(state, current, reply)
+    else:
+        prompt, _, count = agy.turn(event, origin, step)
+        if not state.get("managed") and count > (2 if "baseline" in state else 1):
+            protect(state)
+            return {}
+        parent = ""
+        if origin:
+            with suppress(RuntimeError):
+                parent, _ = agy.read(origin)
+        result = decide("agy", sid, event, state, current, prompt, bool(origin), parent, config)
+    if not result or isinstance(result, dict):
+        return result or {}
+    if agy.read(sid) != (current, False):
+        protect(state)
+        return {}
+    agy.write(sid, result)
+    remember(state, result)
+    return {}
+
+
+def start(event, state):
+    source = event.get("source")
+    if source == "compact":
         return
-    if not (current or origin or final or WECOM.search(prompt)):
-        # 等待原生标题出现，避免在首轮开始时误判。
+    if source not in ("fork", "startup", "clear") and "managed" not in state:
+        protect(state)
         return
-    parent = ""
-    if origin:
-        with suppress(RuntimeError):
-            parent, _ = agy.read(origin)
-        if not parent and current != base_name(current):
-            parent = base_name(current)
-    title = choose(state, current, prompt, reply if final else "", bool(origin), parent, config, final)
-    if title:
-        if agy.read(sid) == (current, False):
-            agy.write(sid, title)
-        state["done"] = True
+    state.setdefault("source", source)
+    if event.get("session_title") and "managed" not in state:
+        state.setdefault("baseline", digest(event["session_title"]))
+
+
+def new_request(event, state):
+    turn = event.get("turn_id")
+    if turn and turn == state.get("turn"):
+        return False
+    state.pop("pending", None)
+    if "managed" in state:
+        raw = event.get("prompt") or event.get("lastUserInput") or ""
+        if not session_titles.SWITCH.match(raw.split("<USER_REQUEST>")[-1]):
+            return False
+    elif state.get("attempts", 0) >= 2:
+        protect(state)
+        return False
+    if turn:
+        state["turn"] = turn
+    return True
 
 
 def handle(host, event):
@@ -221,28 +320,23 @@ def handle(host, event):
     with session(host, sid) as state:
         if state.get("done"):
             return {}
+        if host == "claude" and "deferred" in state and name != "Stop":
+            return deliver_claude(event, state)
         if name == "SessionStart":
-            source = event.get("source")
-            if source not in ("fork", "startup", "clear"):
-                state["done"] = True
-            else:
-                state.setdefault("source", source)
-                if event.get("session_title"):
-                    state.setdefault("baseline", digest(event["session_title"]))
+            start(event, state)
             return {}
         final = name == "Stop"
-        if not final and state.get("attempts", 0) >= 2:
-            state["done"] = True
+        if final:
+            pending = state.get("pending")
+            if not pending or (host == "codex" and pending["turn"] != event.get("turn_id")):
+                return {}
+            if host == "claude":
+                return claude_stop(event, state)
+        elif not new_request(event, state):
             return {}
         config = settings()
         if host == "claude":
             return claude_event(event, state, config)
         if host == "agy":
-            agy_event(event, state, config, final)
-        else:
-            # 首条消息的 rollout 可能还未落盘。保留 turn_id，供 Stop 重试。
-            try:
-                codex_event(event, state, config, meta, final)
-            except (OSError, RuntimeError) as error:
-                print("[agent-title-hook] codex:", type(error).__name__, file=sys.stderr)
-        return {}
+            return agy_event(event, state, config, final)
+        return codex_event(event, state, config, meta, final)
