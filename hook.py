@@ -93,7 +93,10 @@ def decide(host, sid, event, state, current, prompt, fork, parent, config):
     if fork and not parent and current != base_name(current):
         parent = base_name(current)
     inherited_name = fork and inherited(current, parent)
-    placeholder = generic(current) or current.startswith(("@[企微·", "<untrusted_wecom_message", "# 企业微信会话上下文"))
+    auto_english = (host == "agy" and not state and agy.auto_english_title(current)
+                    and bool(agy.HAN.search(prompt) or WECOM.search(prompt)))
+    placeholder = (generic(current) or auto_english
+                   or current.startswith(("@[企微·", "<untrusted_wecom_message", "# 企业微信会话上下文")))
     if not switch and not state.get("greeting") and not inherited_name and (not placeholder or (host == "claude" and current)):
         protect(state)
         return {}
@@ -132,15 +135,10 @@ def decide(host, sid, event, state, current, prompt, fork, parent, config):
 def finalize(state, current, reply):
     request = state.pop("pending")
     result = session_titles.finish(request, reply or "")
-    # 新线程的标题可能在请求开始之后才初始化。
-    initialized = request["before"] == digest("") and (
-        generic(current) or (request["fork"] and request["parent"] and inherited(current, request["parent"]))
-    )
-    if digest(current) != request["before"] and not initialized:
-        # 只在 AGY 首轮确有中文主题时接替中途出现的英文标题。父标题不能充当主题。
-        if (request.get("agy_initial") and agy.ENGLISH_TITLE.fullmatch(current)
-                and agy.HAN.search(result.partition(ARROW)[0])):
-            return result
+    if not result:
+        return ""
+    # 三端宿主都会在首轮异步自动起名且不区分来源；首轮开始时标题为空则允许 Stop 覆盖，后续改名仍受保护。
+    if digest(current) != request["before"] and request["before"] != digest(""):
         protect(state)
         return ""
     return result
@@ -161,7 +159,7 @@ def claude_stop(event, state):
         info = get_session_info(event["session_id"])
         if info is None:
             raise FileNotFoundError()
-        if digest(info.custom_title or "") != request["before"]:
+        if digest(info.custom_title or "") != request["before"] and request["before"] != digest(""):
             protect(state)
             return {}
         rename_session(event["session_id"], title)
@@ -173,7 +171,7 @@ def claude_stop(event, state):
 
 def deliver_claude(event, state):
     saved = state["deferred"]
-    if digest(event.get("session_title") or "") != saved["before"]:
+    if digest(event.get("session_title") or "") != saved["before"] and saved["before"] != digest(""):
         protect(state)
         return {}
     if event.get("hook_event_name") == "SessionStart" and event.get("source") not in ("resume", "startup", "fork"):
@@ -223,6 +221,9 @@ def claude_event(event, state, config):
 
 def codex_event(event, state, config, meta, final):
     sid = event["session_id"]
+    if not final and codex.internal_prompt(event.get("prompt")):
+        protect(state)
+        return {}
     with codex.server(config) as rpc:
         try:
             info = codex.read(rpc, sid)
@@ -240,7 +241,9 @@ def codex_event(event, state, config, meta, final):
             with suppress(RuntimeError):
                 parent = codex.read(rpc, origin).get("name") or ""
         fork = state.get("source") == "fork" or bool(origin)
+        empty_baseline = False
         if final:
+            empty_baseline = state["pending"]["before"] == digest("")
             if origin:
                 state["pending"] = {**state["pending"], "fork": True, "parent": parent}
             result = finalize(state, current, event.get("last_assistant_message"))
@@ -249,7 +252,7 @@ def codex_event(event, state, config, meta, final):
         if not result or isinstance(result, dict):
             return result or {}
         latest = codex.read(rpc, sid)
-        if (latest.get("name") or "") != current or codex.child(latest):
+        if codex.child(latest) or ((latest.get("name") or "") != current and not empty_baseline):
             protect(state)
             return {}
         rpc("thread/name/set", threadId=sid, name=result)
@@ -269,10 +272,13 @@ def agy_event(event, state, config, final):
     if protected:
         protect(state)
         return {}
+    empty_baseline = False
     if final:
+        pending = state["pending"]
+        empty_baseline = pending["before"] == digest("")
         reply = ""
-        source = "candidate" if state["pending"].get("candidate") else "fallback"
-        if not (state["pending"].get("candidate") or state["pending"]["fallback"]):
+        source = "candidate" if pending.get("candidate") else "fallback"
+        if not (pending.get("candidate") or pending["fallback"]):
             _, reply, _ = agy.turn(event, origin, step)
         result = finalize(state, current, reply)
     else:
@@ -286,12 +292,10 @@ def agy_event(event, state, config, final):
             with suppress(RuntimeError):
                 parent, _ = agy.read(origin, use_summary=True)
         result = decide("agy", sid, event, state, current, prompt, bool(origin), parent, config)
-        if ("pending" in state and state["attempts"] == 1 and "managed" not in state
-                and count <= 1 and generic(current)):
-            state["pending"]["agy_initial"] = True
     if not result or isinstance(result, dict):
         return result or {}
-    if agy.read(sid, use_summary=use_summary) != (current, False):
+    latest, latest_protected = agy.read(sid, use_summary=use_summary)
+    if latest_protected or (latest != current and not empty_baseline):
         protect(state)
         return {}
     agy.write(sid, result)

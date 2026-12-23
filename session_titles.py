@@ -57,8 +57,8 @@ def submit(state, key, text):
     request = state.get("pending")
     if not request or key != request["key"] or "candidate" in request:
         return False
-    topic = text.strip()
-    if (not re.fullmatch(r"[\w\u3400-\u9fff .-]{2,60}", topic)
+    topic = " ".join(text.split())
+    if (not re.fullmatch(r"[\w\u3400-\u9fff .\-、/+:：()（）]{2,60}", topic)
             or clean_line(topic) != topic or generic(topic)
             or topic in ("候选标题", "会话标题", "新标题", "中文短标题", request["parent"])):
         return False

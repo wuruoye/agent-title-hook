@@ -2,6 +2,7 @@
 from contextlib import contextmanager, suppress
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
@@ -72,6 +73,13 @@ def metadata(event):
         if line.get("type") == "session_meta":
             return line.get("payload") or {}
     return {}
+
+
+INTERNAL_PROMPT = re.compile(r"^\s*This is an app-generated request\b", re.I)
+
+
+def internal_prompt(prompt):
+    return isinstance(prompt, str) and bool(INTERNAL_PROMPT.match(prompt))
 
 
 def child(info):

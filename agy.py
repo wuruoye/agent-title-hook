@@ -19,11 +19,27 @@ USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 INJECTED_BANNER = re.compile(
     r"^(?:🔔 后台任务回调|🧭 助手验收引导|📨 助手派发消息|📨 跨会话投递|📣 跨会话通知|⏰ 定时任务汇总|💬 跨会话消息)"
 )
-# AGY 没有返回标题来源。只识别常见的短英文标题，不能单凭语言判断能否改名。
-ENGLISH_TITLE = re.compile(
-    r"[A-Z][A-Za-z0-9.+-]*(?: (?:[A-Z][A-Za-z0-9.+-]*|a|an|and|at|for|from|in|of|on|the|to|with)){0,8}"
-    r" [A-Z][A-Za-z0-9.+-]*"
-)
+# AGY 没有返回标题来源。识别常见的纯 ASCII 英文自动标题（含 64-bit、iOS、v2 等词形）。
+_ENGLISH_STOPWORDS = frozenset({
+    "a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "via", "vs", "with",
+})
+_ENGLISH_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+#&'-]*")
+
+
+def auto_english_title(title: str) -> bool:
+    words = title.strip().split()
+    if not 2 <= len(words) <= 12 or not title.isascii() or not any(ch.isalpha() for ch in title):
+        return False
+    if not all(_ENGLISH_TOKEN.fullmatch(word) for word in words):
+        return False
+    styled = content = 0
+    for word in words:
+        if word.lower() in _ENGLISH_STOPWORDS:
+            continue
+        content += 1
+        if word[0].isupper() or word[0].isdigit() or any(ch.isupper() for ch in word[1:]):
+            styled += 1
+    return content >= 2 and styled * 2 >= content
 
 
 def varint(stream):

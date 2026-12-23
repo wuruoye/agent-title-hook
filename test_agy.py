@@ -62,10 +62,59 @@ class AgyTitles(unittest.TestCase):
         self.event("Stop")
         self.assertEqual(self.writes, ["雨滴折射原理"])
 
-    def test_manual_title_during_turn(self):
-        self.begin("翻译")
+    def test_manual_title_after_first_turn_is_protected(self):
+        self.begin("哈喽")
+        self.title = "Casual Greeting"
+        self.event("Stop")
+        self.assertEqual(self.writes, ["日常问候"])
+        # 首轮结束后用户手动改名，后续请求不再覆盖。
+        self.title = "我的自定义名称"
+        self.prompt = "请修复波形错位"
+        with self.log.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "USER_INPUT", "content": self.prompt}) + "\n")
+        self.assertEqual(self.event("PreInvocation"), {})
+        self.event("Stop")
+        self.assertEqual(self.writes, ["日常问候"])
+
+    def test_manual_title_during_non_empty_turn_is_protected(self):
+        self.begin("哈喽")
+        self.event("Stop")
+        self.begin("请修复波形错位")
         self.title = "我的自定义名称"
         self.event("Stop")
+        self.assertEqual(self.writes, ["日常问候"])
+
+    def test_candidate_overrides_mid_turn_chinese_and_digit_english_titles(self):
+        # 复现 AGY 首轮中途自动生成含数字的英文标题（如 64-bit）
+        key = self.begin("看看这个问题")
+        self.title = "Audio 64-bit Export Review"
+        self.assertTrue(hook.propose("agy", "example", key, "排查64位导出、采样异常"))
+        self.event("Stop")
+        self.assertEqual(self.writes, ["排查64位导出、采样异常"])
+
+    def test_candidate_overrides_mid_turn_chinese_auto_title(self):
+        # 复现 AGY 首轮中途按附件名自动生成浅层中文标题
+        key = self.begin("这个符合预期吗")
+        self.title = "导出模块改造效果评估"
+        self.assertTrue(hook.propose("agy", "example", key, "排查列表计数不实时刷新"))
+        self.event("Stop")
+        self.assertEqual(self.writes, ["排查列表计数不实时刷新"])
+
+    def test_resumed_first_turn_with_english_auto_title(self):
+        # 复现首轮中断后次轮发“继续”时 AGY 已提前落盘英文自动标题
+        self.title = "Audio Buffer Wrapper Crash Issue"
+        key = self.begin("继续")
+        self.assertTrue(hook.propose("agy", "example", key, "排查缓冲封装空指针异常"))
+        self.event("Stop")
+        self.assertEqual(self.writes, ["排查缓冲封装空指针异常"])
+
+    def test_preset_chinese_title_is_protected(self):
+        # 预置中文标题不应被覆盖
+        self.title = "复核搜索排序实验指标"
+        self.prompt = "请复核这组数据"
+        with self.log.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "USER_INPUT", "content": self.prompt}) + "\n")
+        self.assertEqual(self.event("PreInvocation"), {})
         self.assertFalse(self.writes)
 
     def test_short_task_without_candidate(self):
