@@ -7,10 +7,23 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 from urllib.parse import urlsplit
 
 HOME = Path.home() / ".gemini/antigravity"
+HAN = re.compile(r"[\u3400-\u9fff]")
+GREETING = re.compile(r"(?:哈[喽啰罗囉]|嗨|嘿|你们好|你好|您好|早安|早上好|中午好|下午好|晚上好|在吗)[呀啊啦嘛吗~～]*")
+GREETING_TITLE = "日常问候"
+USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+INJECTED_BANNER = re.compile(
+    r"^(?:🔔 后台任务回调|🧭 助手验收引导|📨 助手派发消息|📨 跨会话投递|📣 跨会话通知|⏰ 定时任务汇总|💬 跨会话消息)"
+)
+# AGY 没有返回标题来源。只识别常见的短英文标题，不能单凭语言判断能否改名。
+ENGLISH_TITLE = re.compile(
+    r"[A-Z][A-Za-z0-9.+-]*(?: (?:[A-Z][A-Za-z0-9.+-]*|a|an|and|at|for|from|in|of|on|the|to|with)){0,8}"
+    r" [A-Z][A-Za-z0-9.+-]*"
+)
 
 
 def varint(stream):
@@ -111,17 +124,26 @@ def rpc(method, **body):
     raise RuntimeError("AGY conversation service unavailable")
 
 
-def read(sid):
+def read(sid, *, use_summary=False):
     conv = rpc("GetConversation", conversationId=sid)
     annotations = conv.get("annotations") or {}
     meta = conv.get("metadata") or {}
-    title = annotations.get("title") or (conv.get("state") or {}).get("summary") or ""
+    # 新会话的 summary 常是首问预览，不能据此判断用户已命名。
+    title = annotations.get("title") or ""
+    if use_summary and not title:
+        title = (conv.get("state") or {}).get("summary") or ""
     protected = bool(meta.get("parentConversationId") or meta.get("tags") or annotations.get("pinned"))
     return title, protected
 
 
 def write(sid, title):
     rpc("UpdateConversation", conversationId=sid, annotations={"title": title})
+
+
+def _is_injected_banner(text):
+    match = USER_REQ.search(text or "")
+    inner = (match.group(1) if match else (text or "")).lstrip()
+    return bool(INJECTED_BANNER.match(inner))
 
 
 def turn(event, parent, step):
@@ -133,6 +155,7 @@ def turn(event, parent, step):
     path = Path(event.get("transcriptPath") or logs / "transcript.jsonl")
     full = path.with_name("transcript_full.jsonl")
     count, latest, reply, quote = 0, "", "", ""
+    seen_reply, last_ts = False, ""
     with suppress(FileNotFoundError), (full if full.is_file() else path).open(encoding="utf-8") as f:
         for line in f:
             with suppress(ValueError):
@@ -141,15 +164,23 @@ def turn(event, parent, step):
                     continue
                 kind, body = item.get("type"), item.get("content") or ""
                 if kind == "USER_INPUT":
-                    count += 1
-                    latest, reply, quote = body, "", ""
+                    if _is_injected_banner(body):
+                        continue
+                    ts = item.get("timestamp") or item.get("created_at") or ""
+                    if count and not seen_reply and ts and ts == last_ts:
+                        latest = f"{latest}\n{body}" if latest else body
+                    else:
+                        count += 1
+                        latest, reply, quote = body, "", ""
+                        seen_reply, last_ts = False, ts
                 elif kind == "PLANNER_RESPONSE" and count:
+                    seen_reply = True
                     reply = body
                 elif kind == "GENERIC" and count and "企业微信会话上下文" in body:
                     quote = body
             if count > 2:
                 break
-    if not prompt or (latest and prompt.strip() in latest):
+    if not prompt or (latest and (prompt.strip() in latest or _is_injected_banner(prompt))):
         prompt = latest or prompt
     if quote and ("wecom_" in prompt or "企微·" in prompt):
         prompt += "\n" + quote

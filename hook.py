@@ -83,7 +83,7 @@ def decide(host, sid, event, state, current, prompt, fork, parent, config):
     """在模型读取请求前决定是否委托。显式指定的其他提供商仍按原方式工作。"""
     if not prompt or prompt.lstrip().startswith(("/fork", "/branch", "/rename", "/clear")):
         return {}
-    switch = "managed" in state
+    switch = "managed" in state and not state.get("greeting")
     expected = state.get("managed") or state.get("baseline")
     if expected and expected != digest(current):
         protect(state)
@@ -94,22 +94,33 @@ def decide(host, sid, event, state, current, prompt, fork, parent, config):
         parent = base_name(current)
     inherited_name = fork and inherited(current, parent)
     placeholder = generic(current) or current.startswith(("@[企微·", "<untrusted_wecom_message", "# 企业微信会话上下文"))
-    if not switch and not inherited_name and (not placeholder or (host == "claude" and current)):
+    if not switch and not state.get("greeting") and not inherited_name and (not placeholder or (host == "claude" and current)):
         protect(state)
         return {}
     data = context(prompt, directories=config.get("relay_dirs"))
+    provider = config.get("provider", "session")
     if switch:
         if not session_titles.SWITCH.match(data["request"]):
             return {}
         data["request"] = session_titles.SWITCH.sub("", data["request"])
+    elif host == "agy" and provider in ("session", "local") and agy.HAN.search(data["request"]):
+        # 普通中文首问也命名。兜底时优先用用户的中文要求，跳过前面的英文日志。
+        if not fork and not WECOM.search(prompt) and agy.GREETING.fullmatch(data["request"]):
+            data["request"] = agy.GREETING_TITLE
+        else:
+            data["request"] = "\n".join(line for line in data["request"].splitlines() if agy.HAN.search(line))
     elif not (fork or current or WECOM.search(prompt) or generic(data["request"])):
         protect(state)
         return {}
     state.setdefault("baseline", digest(current))
     state["attempts"] = state.get("attempts", 0) + 1
-    if config.get("provider", "session") == "session":
-        return session_titles.begin(host, sid, state, data, fork, parent, digest(current),
-                                    event.get("turn_id"), switch)
+    if provider == "session":
+        output = session_titles.begin(host, sid, state, data, fork, parent, digest(current),
+                                      event.get("turn_id"), switch)
+        if (host == "agy" and not state["pending"]["fallback"] and not generic(data["request"])
+                and re.fullmatch(r"[\u3400-\u9fff]{2}", data["request"])):
+            state["pending"]["fallback"] = data["request"]
+        return output
     try:
         topic = models.generate(data, config)
     except Exception as error:
@@ -120,14 +131,19 @@ def decide(host, sid, event, state, current, prompt, fork, parent, config):
 
 def finalize(state, current, reply):
     request = state.pop("pending")
-    # 新线程的标题可能在请求开始之后才初始化。只接受可确认的占位名或继承名。
+    result = session_titles.finish(request, reply or "")
+    # 新线程的标题可能在请求开始之后才初始化。
     initialized = request["before"] == digest("") and (
         generic(current) or (request["fork"] and request["parent"] and inherited(current, request["parent"]))
     )
     if digest(current) != request["before"] and not initialized:
+        # 只在 AGY 首轮确有中文主题时接替中途出现的英文标题。父标题不能充当主题。
+        if (request.get("agy_initial") and agy.ENGLISH_TITLE.fullmatch(current)
+                and agy.HAN.search(result.partition(ARROW)[0])):
+            return result
         protect(state)
         return ""
-    return session_titles.finish(request, reply or "")
+    return result
 
 
 def claude_output(name, title):
@@ -247,16 +263,20 @@ def agy_event(event, state, config, final):
     if child:
         protect(state)
         return {}
-    current, protected = agy.read(sid)
+    # 外部模型沿用原来的摘要判断，避免扩大请求发送范围。
+    use_summary = config.get("provider", "session") not in ("session", "local")
+    current, protected = agy.read(sid, use_summary=use_summary)
     if protected:
         protect(state)
         return {}
     if final:
         reply = ""
+        source = "candidate" if state["pending"].get("candidate") else "fallback"
         if not (state["pending"].get("candidate") or state["pending"]["fallback"]):
             _, reply, _ = agy.turn(event, origin, step)
         result = finalize(state, current, reply)
     else:
+        source = "direct"
         prompt, _, count = agy.turn(event, origin, step)
         if not state.get("managed") and count > (2 if "baseline" in state else 1):
             protect(state)
@@ -264,15 +284,28 @@ def agy_event(event, state, config, final):
         parent = ""
         if origin:
             with suppress(RuntimeError):
-                parent, _ = agy.read(origin)
+                parent, _ = agy.read(origin, use_summary=True)
         result = decide("agy", sid, event, state, current, prompt, bool(origin), parent, config)
+        if ("pending" in state and state["attempts"] == 1 and "managed" not in state
+                and count <= 1 and generic(current)):
+            state["pending"]["agy_initial"] = True
     if not result or isinstance(result, dict):
         return result or {}
-    if agy.read(sid) != (current, False):
+    if agy.read(sid, use_summary=use_summary) != (current, False):
         protect(state)
         return {}
     agy.write(sid, result)
+    if agy.read(sid)[0] != result:
+        protect(state)
+        state["outcome"] = "write_unconfirmed"
+        return {}
     remember(state, result)
+    state["outcome"] = source
+    # 问候是临时标题。下一次具体提问可重新命名，手动修改仍由摘要校验保护。
+    if result == agy.GREETING_TITLE:
+        state["greeting"] = True
+    else:
+        state.pop("greeting", None)
     return {}
 
 
@@ -293,7 +326,7 @@ def new_request(event, state):
     if turn and turn == state.get("turn"):
         return False
     state.pop("pending", None)
-    if "managed" in state:
+    if "managed" in state and not state.get("greeting"):
         raw = event.get("prompt") or event.get("lastUserInput") or ""
         if not session_titles.SWITCH.match(raw.split("<USER_REQUEST>")[-1]):
             return False
